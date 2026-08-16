@@ -59,15 +59,38 @@ export async function POST(request) {
     const size = form.get("size") || "55cm";
 
     if (!photo) {
+      console.error("[mockup] no photo field in form data");
       return new Response("No photo uploaded", { status: 400 });
     }
 
     const photoBuffer = Buffer.from(await photo.arrayBuffer());
+
+    // Diagnostics — visible in Vercel's Logs tab for this project.
+    // A near-zero size here means the upload itself is broken upstream,
+    // before Gemini is ever involved.
+    console.log("[mockup] received photo", {
+      name: photo.name,
+      type: photo.type,
+      sizeBytes: photoBuffer.length,
+      size,
+    });
+
+    if (photoBuffer.length < 1000) {
+      console.error("[mockup] photo buffer suspiciously small, rejecting", photoBuffer.length);
+      return new Response(
+        `Upload looks empty or corrupted (${photoBuffer.length} bytes). Try a different photo.`,
+        { status: 400 }
+      );
+    }
+
     const input = [
       { type: "image", mime_type: photo.type || "image/jpeg", data: photoBuffer.toString("base64") },
     ];
 
-    if (fs.existsSync(REFERENCE_PATH)) {
+    const hasReference = fs.existsSync(REFERENCE_PATH);
+    console.log("[mockup] reference image found:", hasReference, REFERENCE_PATH);
+
+    if (hasReference) {
       input.push({
         type: "image",
         mime_type: "image/png",
@@ -85,18 +108,34 @@ export async function POST(request) {
     });
 
     let imageBuffer = null;
+    let modelText = "";
     for (const step of interaction.steps) {
       if (step.type === "model_output") {
         for (const block of step.content) {
           if (block.type === "image") {
             imageBuffer = Buffer.from(block.data, "base64");
           }
+          if (block.type === "text") {
+            modelText += block.text;
+          }
         }
       }
     }
 
+    if (modelText) {
+      // If Gemini explains itself instead of returning an image (safety
+      // block, couldn't parse the photo, etc.), that explanation is the
+      // actual bug report — log it so it's not silently lost.
+      console.log("[mockup] model text response:", modelText);
+    }
+
     if (!imageBuffer) {
-      return new Response("Gemini did not return an image", { status: 502 });
+      return new Response(
+        modelText
+          ? `Gemini did not return an image. It said: ${modelText}`
+          : "Gemini did not return an image, and gave no explanation.",
+        { status: 502 }
+      );
     }
 
     // Store it so the preview survives past this one request — needed for
